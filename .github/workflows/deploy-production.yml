@@ -1,10 +1,7 @@
 name: Deployment
+# Nur manuell (Actions > Deployment > Run workflow, Branch main). Staging deployt automatisch bei Push auf main.
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - v*
+  workflow_dispatch:
 
 # Eigene Gruppe pro Umgebung; laufende Deploys nicht abbrechen (sonst bleibt der Deployer-Lock stehen)
 concurrency:
