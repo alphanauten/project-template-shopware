@@ -71,7 +71,7 @@ jobs:
     steps:
       - name: App-Token erzeugen
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.SECURITY_BOT_APP_ID }}
           private-key: ${{ secrets.SECURITY_BOT_PRIVATE_KEY }}
@@ -260,7 +260,7 @@ jobs:
       # Ohne Änderung wird kein PR angelegt; ein offener PR wird aktualisiert bzw. geschlossen.
       - name: Pull Request erstellen/aktualisieren
         id: pr
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ steps.app.outputs.token }}
           branch: ${{ matrix.lane == 'shopware' && 'shopware-update' || 'security-updates' }}
