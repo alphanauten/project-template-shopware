@@ -103,8 +103,13 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           git checkout -f "$BASE_SHA"
           composer install --no-dev --no-scripts --no-progress
-          # Ohne Theme-Build: Für den Ausgangsstand zählen Datenbank, Migrationen und Plugin-Stand
-          vendor/bin/shopware-deployment-helper run --skip-theme-compile
+          # Ohne Theme-Build: Für den Ausgangsstand zählen Datenbank, Migrationen und Plugin-Stand.
+          # Scheitert schon der Ziel-Branch (etwa der PR, der genau das repariert), wird der
+          # PR-Stand stattdessen frisch installiert.
+          if ! vendor/bin/shopware-deployment-helper run --skip-theme-compile; then
+            echo "::warning::Ausgangsstand ließ sich nicht installieren, der Update-Pfad wird nicht geprüft. PR-Stand wird neu installiert."
+            mysql -h 127.0.0.1 -uroot -proot -e 'DROP DATABASE IF EXISTS shopware'
+          fi
           git checkout -f "$GITHUB_SHA"
 
       # --- PR-Stand: Build wie im Deploy, dann Installation bzw. Update ---------------
