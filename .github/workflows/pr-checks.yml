@@ -1,0 +1,17 @@
+name: PR-Checks
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: ${{ github.repository != 'alphanauten/project-template-shopware' }}
+    uses: alphanauten/project-template-shopware/.github/workflows/reusable-test.yml@v1
+    secrets: inherit

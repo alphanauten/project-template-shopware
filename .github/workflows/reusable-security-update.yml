@@ -1,0 +1,198 @@
+# Sucht Sicherheitsupdates und legt dafür einen Pull Request an. Deployt NICHT selbst:
+# Nach dem Merge übernimmt der normale Deploy-Workflow (reusable-deploy.yml).
+#
+#   1. Shopware-Pakete auf das neueste Patch-Release der installierten Version (z. B. 6.6.10.x)
+#   2. Shopware Security Plugin (SwagPlatformSecurity)
+#   3. Von `composer audit` gemeldete Fremdpakete, einzeln
+#   4. PR mit Paket-Diff und Audit-Ergebnis, optional mit Auto-Merge
+#
+# Secrets (am besten auf Organisationsebene, im Aufrufer `secrets: inherit`):
+#   SHOPWARE_PACKAGES_TOKEN   Token für packages.shopware.com
+#   SECURITY_BOT_APP_ID       GitHub App (Contents + Pull requests: write). Ein PR, der mit dem
+#   SECURITY_BOT_PRIVATE_KEY  GITHUB_TOKEN erstellt wird, würde keine Checks und keinen Deploy auslösen.
+
+name: Security-Update
+
+on:
+  workflow_call:
+    inputs:
+      php_version:
+        type: string
+        default: '8.3'
+      composer_version:
+        type: string
+        default: 'v2'
+        description: 'Composer-Version für setup-php, z. B. 2.8.12 zum Festsetzen'
+      security_plugin_package:
+        type: string
+        default: store.shopware.com/swagplatformsecurity
+      update_core_patch:
+        type: boolean
+        default: true
+        description: 'shopware/* auf das neueste Patch-Release der installierten Version heben'
+      update_audited_packages:
+        type: boolean
+        default: true
+        description: 'Von composer audit gemeldete Fremdpakete aktualisieren'
+      auto_merge:
+        type: boolean
+        default: false
+        description: 'Auto-Merge aktivieren (benötigt Branch Protection mit Pflicht-Checks)'
+    secrets:
+      SHOPWARE_PACKAGES_TOKEN:
+        required: true
+      SECURITY_BOT_APP_ID:
+        required: true
+      SECURITY_BOT_PRIVATE_KEY:
+        required: true
+
+jobs:
+  update:
+    name: Sicherheitsupdates suchen
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSER_AUTH: '{"bearer":{"packages.shopware.com":"${{ secrets.SHOPWARE_PACKAGES_TOKEN }}"}}'
+      COMPOSER_NO_INTERACTION: '1'
+      PLUGIN_PACKAGE: ${{ inputs.security_plugin_package }}
+
+    steps:
+      - name: App-Token erzeugen
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.SECURITY_BOT_APP_ID }}
+          private-key: ${{ secrets.SECURITY_BOT_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          extensions: ctype, curl, dom, fileinfo, gd, iconv, intl, json, mbstring, openssl, pcre, pdo, pdo_mysql, phar, simplexml, sodium, xml, zip, zlib
+          tools: composer:${{ inputs.composer_version }}
+          coverage: none
+
+      - name: Ausgangsstand sichern
+        run: |
+          cp composer.json composer.lock "$RUNNER_TEMP/"
+          composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-before.json" || true
+
+      # Alle Updates nur im Lockfile (--no-install, --no-scripts): Es wird nichts installiert,
+      # Build und Tests laufen anschließend im PR über reusable-test.yml.
+      - name: Shopware (Patch) und Security Plugin aktualisieren
+        env:
+          UPDATE_CORE: ${{ inputs.update_core_patch }}
+        run: |
+          core_pkgs=()
+          if [ "$UPDATE_CORE" = "true" ]; then
+            core=$(composer show --locked --format=json shopware/core | jq -r '.versions[0]')
+            line=$(echo "${core#v}" | cut -d. -f1-3)          # v6.6.10.4 -> 6.6.10
+            reqs=()
+            for p in shopware/core shopware/administration shopware/storefront shopware/elasticsearch; do
+              if jq -e --arg p "$p" '.require[$p]' composer.json > /dev/null; then
+                reqs+=("$p:~$line.0"); core_pkgs+=("$p")
+              fi
+            done
+            # Constraint auf Patch-Releases dieser Version (~6.6.10.0). Minor/Major bleibt Handarbeit.
+            if [ ${#reqs[@]} -gt 0 ]; then
+              composer require "${reqs[@]}" --no-update
+            fi
+          fi
+
+          plugin_pkgs=()
+          if jq -e --arg p "$PLUGIN_PACKAGE" '.require[$p]' composer.json > /dev/null; then
+            plugin_pkgs=("$PLUGIN_PACKAGE")
+          else
+            echo "::warning::$PLUGIN_PACKAGE ist nicht in composer.json. Bitte einmalig manuell einrichten."
+            echo "> ⚠️ Security Plugin \`$PLUGIN_PACKAGE\` ist in diesem Projekt nicht installiert." >> "$RUNNER_TEMP/pr-body.md"
+          fi
+
+          if [ $(( ${#core_pkgs[@]} + ${#plugin_pkgs[@]} )) -eq 0 ]; then
+            exit 0
+          fi
+
+          if composer update "${core_pkgs[@]}" "${plugin_pkgs[@]}" -W --no-install --no-scripts; then
+            exit 0
+          fi
+
+          # Kein sicheres Patch-Release verfügbar (z. B. Version am Supportende) oder Konflikt:
+          # Core zurücksetzen, damit wenigstens das Security Plugin aktualisiert wird.
+          echo "::warning::Shopware-Patch-Update nicht möglich (Version am Supportende oder Konflikt). Upgrade manuell prüfen."
+          echo "> ⚠️ Shopware-Patch-Update war nicht möglich. Version am Supportende oder Konflikt: Upgrade manuell prüfen." >> "$RUNNER_TEMP/pr-body.md"
+          cp "$RUNNER_TEMP/composer.json" "$RUNNER_TEMP/composer.lock" .
+          if [ ${#plugin_pkgs[@]} -gt 0 ]; then
+            composer update "${plugin_pkgs[@]}" -w --no-install --no-scripts
+          fi
+
+      - name: Gemeldete Fremdpakete aktualisieren
+        if: inputs.update_audited_packages
+        run: |
+          composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-mid.json" || true
+          # shopware/* wird oben über das Patch-Update abgedeckt
+          mapfile -t pkgs < <(jq -r '.advisories | keys[]' "$RUNNER_TEMP/audit-mid.json" | grep -v '^shopware/' || true)
+
+          blocked=()
+          for p in "${pkgs[@]}"; do
+            echo "::group::composer update $p"
+            # Einzeln, damit ein blockiertes Paket die anderen nicht aufhält
+            composer update "$p" -w --no-install --no-scripts || blocked+=("$p")
+            echo "::endgroup::"
+          done
+
+          if [ ${#blocked[@]} -gt 0 ]; then
+            echo "::warning::Nicht aktualisierbar: ${blocked[*]}"
+            echo "> ⚠️ Durch Versionsvorgaben blockiert (\`composer why-not <paket> <version>\`): ${blocked[*]}" >> "$RUNNER_TEMP/pr-body.md"
+          fi
+
+      - name: PR-Beschreibung erstellen
+        run: |
+          composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-after.json" || true
+          count() { jq '[.advisories[]?[]?] | length' "$1"; }
+          {
+            echo
+            echo "## Geänderte Pakete"
+            echo
+            echo "| Paket | vorher | nachher |"
+            echo "|---|---|---|"
+            jq -rn --slurpfile a "$RUNNER_TEMP/composer.lock" --slurpfile b composer.lock '
+              def versions(l): ([l.packages[]?, l["packages-dev"][]?] | map({(.name): .version}) | add) // {};
+              versions($a[0]) as $old | versions($b[0]) as $new
+              | (($old + $new) | keys[]) as $k
+              | select($old[$k] != $new[$k])
+              | "| \($k) | \($old[$k] // "–") | \($new[$k] // "entfernt") |"'
+            echo
+            echo "## composer audit"
+            echo
+            echo "Advisories vorher: **$(count "$RUNNER_TEMP/audit-before.json")**, nachher: **$(count "$RUNNER_TEMP/audit-after.json")**"
+            echo
+            jq -r '.advisories[]?[]? | "- `\(.packageName)` \(.cve // .advisoryId): \(.title)"' "$RUNNER_TEMP/audit-after.json"
+            echo
+            echo "---"
+            echo "Nach dem Merge deployt der normale Deploy-Workflow. Plugin-Updates und Migrationen übernimmt der shopware-deployment-helper."
+          } >> "$RUNNER_TEMP/pr-body.md"
+          cat "$RUNNER_TEMP/pr-body.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Ohne Änderung wird kein PR angelegt; ein offener PR wird aktualisiert bzw. geschlossen.
+      - name: Pull Request erstellen/aktualisieren
+        id: pr
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+          branch: security-updates
+          delete-branch: true
+          add-paths: |
+            composer.json
+            composer.lock
+          commit-message: 'chore(security): Sicherheitsupdates'
+          title: 'Sicherheitsupdates (composer)'
+          body-path: ${{ runner.temp }}/pr-body.md
+          labels: security
+
+      - name: Auto-Merge aktivieren
+        if: inputs.auto_merge && steps.pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh pr merge --auto --squash "${{ steps.pr.outputs.pull-request-number }}"

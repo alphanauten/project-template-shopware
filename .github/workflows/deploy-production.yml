@@ -6,9 +6,10 @@ on:
     tags:
       - v*
 
+# Eigene Gruppe pro Umgebung; laufende Deploys nicht abbrechen (sonst bleibt der Deployer-Lock stehen)
 concurrency:
-  cancel-in-progress: true
-  group: deployment
+  cancel-in-progress: false
+  group: deployment-production
 
 jobs:
   check-secret:
@@ -32,3 +33,4 @@ jobs:
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-deploy.yml@v1
     with:
       environment: "production"
+    secrets: inherit
