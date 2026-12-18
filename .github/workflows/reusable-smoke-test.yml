@@ -1,0 +1,64 @@
+# Smoke-Test gegen eine laufende Umgebung (Staging oder Produktion) nach dem Deploy.
+# Migrationen, Plugin-Updates und system:check prüft bereits der Deploy selbst (deploy.php);
+# hier geht es darum, ob der Shop danach von außen funktioniert.
+
+name: Smoke-Test
+
+on:
+  workflow_call:
+    inputs:
+      url:
+        type: string
+        required: true
+        description: 'Basis-URL des Shops, z. B. https://staging.example.com'
+    secrets:
+      BASIC_AUTH:
+        required: false
+        description: 'user:passwort, falls die Umgebung hinter einer Basic Auth liegt'
+
+jobs:
+  smoke:
+    name: Smoke-Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Smoke-Test
+        env:
+          URL: ${{ inputs.url }}
+          BASIC_AUTH: ${{ secrets.BASIC_AUTH }}
+        run: |
+          set +e    # alle Checks durchlaufen, Ergebnis über $fail
+          if [ -z "$URL" ]; then
+            echo "::error::Keine URL für den Smoke-Test. Repository-Variable STAGING_URL bzw. PRODUCTION_URL setzen."
+            exit 1
+          fi
+          BASE=${URL%/}
+          BODY="$RUNNER_TEMP/body"
+          AUTH=()
+          if [ -n "$BASIC_AUTH" ]; then AUTH=(-u "$BASIC_AUTH"); fi
+
+          # Kurz warten, falls der Shop direkt nach dem Umschalten noch Caches aufbaut
+          for _ in $(seq 1 12); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/")" = 200 ] && break
+            sleep 5
+          done
+
+          fail=0
+          check() {   # name pfad erwarteter_status [muss_enthalten]
+            local name="$1" url="$BASE$2" expect="$3" needle="${4:-}" code
+            code=$(curl -sS -L -o "$BODY" -w '%{http_code}' "${AUTH[@]}" "$url" || true)
+            if [ "$code" != "$expect" ]; then
+              echo "::error::$name: HTTP $code (erwartet $expect) – $url"; fail=1; return
+            fi
+            if [ -n "$needle" ] && ! grep -q "$needle" "$BODY"; then
+              echo "::error::$name: Antwort enthält '$needle' nicht – $url"; fail=1; return
+            fi
+            echo "✅ $name (HTTP $code)"
+          }
+
+          check "Startseite"     "/"                                     200 "</html>"
+          check "Suche"          "/search?search=test"                   200 "</html>"
+          check "404-Seite"      "/smoke-test-gibt-es-nicht-$RANDOM"     404
+          check "Administration" "/admin"                                200 "</html>"
+
+          exit $fail

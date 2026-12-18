@@ -1,4 +1,4 @@
-name: Deployment
+name: Deployment to Staging
 on:
   push:
     branches:
@@ -10,25 +10,18 @@ concurrency:
   group: deployment-staging
 
 jobs:
-  check-secret:
-    runs-on: ubuntu-latest
-    outputs:
-      shopware-composer-token-exists: ${{ steps.shopware-composer-token.outputs.defined }}
-    steps:
-      - name: Check for Secret availability
-        id: shopware-composer-token
-        shell: bash
-        run: |
-          if [ "${{ secrets.SHOPWARE_PACKAGES_TOKEN }}" != '' ]; then
-            echo "defined=true" >> $GITHUB_OUTPUT;
-          else
-            echo "defined=false" >> $GITHUB_OUTPUT;
-          fi
   build:
-    if: ${{ github.ref == 'refs/heads/main' }}
     name: Build & Deploy
-    needs: [check-secret]
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-deploy.yml@v1
     with:
       environment: "staging"
     secrets: inherit
+
+  # Ein grüner Lauf dieses Workflows ist die Voraussetzung für den automatischen Produktions-Deploy
+  smoke:
+    needs: build
+    uses: alphanauten/project-template-shopware/.github/workflows/reusable-smoke-test.yml@v1
+    with:
+      url: ${{ vars.STAGING_URL }}
+    secrets:
+      BASIC_AUTH: ${{ secrets.STAGING_BASIC_AUTH }}
