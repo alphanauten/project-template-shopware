@@ -115,19 +115,40 @@ jobs:
               || echo "> ⚠️ Security Plugin konnte nicht aktualisiert werden (Lizenz/Token oder Konflikt)." >> "$BODY"
           fi
 
-          composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-mid.json" || true
-          # shopware/* gehört in die Spur "shopware"
-          mapfile -t pkgs < <(jq -r '.advisories | keys[]' "$RUNNER_TEMP/audit-mid.json" | grep -v '^shopware/' || true)
-          for p in "${pkgs[@]}"; do
-            if excluded "$p"; then
-              echo "> ℹ️ \`$p\` ist ausgeschlossen (exclude_packages) und wurde nicht aktualisiert." >> "$BODY"
-              continue
-            fi
-            echo "::group::composer update $p"
-            # Einzeln, damit ein blockiertes Paket die anderen nicht aufhält. Ob es geklappt hat,
-            # zeigt das Audit danach (composer endet auch ohne Fehler, wenn sich nichts ändert).
-            composer update "$p" -w --minimal-changes --no-install --no-scripts || true
-            echo "::endgroup::"
+          # Wiederholen, solange sich etwas tut: Manche Updates gehen erst, wenn ein anderes Paket
+          # schon neuer ist (z. B. symfony/http-kernel 7.4.27 verlangt symfony/serializer >= 7.4.27).
+          for pass in 1 2 3 4 5; do
+            before=$(sha1sum composer.lock)
+            composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-mid.json" || true
+            # shopware/* gehört in die Spur "shopware"
+            mapfile -t pkgs < <(jq -r '.advisories | keys[]' "$RUNNER_TEMP/audit-mid.json" | grep -v '^shopware/' || true)
+            for p in "${pkgs[@]}"; do
+              if excluded "$p"; then
+                if [ "$pass" = 1 ]; then echo "> ℹ️ \`$p\` ist ausgeschlossen (exclude_packages) und wurde nicht aktualisiert." >> "$BODY"; fi
+                continue
+              fi
+              echo "::group::composer update $p (Durchgang $pass)"
+              # Einzeln, damit ein blockiertes Paket die anderen nicht aufhält. Ob es geklappt hat,
+              # zeigt das Audit danach (composer endet auch ohne Fehler, wenn sich nichts ändert).
+              if ! out=$(composer update "$p" -w --minimal-changes --no-install --no-scripts 2>&1); then
+                echo "$out"
+                # Die neue Version kollidiert oft mit einem Paket ohne eigene Lücke, das deshalb nicht
+                # aktualisiert wird (framework-bundle 7.4.27 "conflicts with symfony/console <7.4.15").
+                # Einmal mit diesen Paketen zusammen versuchen; shopware/* bleibt Sache der anderen Spur.
+                extra=()
+                while read -r c; do
+                  if [[ $c != shopware/* ]] && ! excluded "$c"; then extra+=("$c"); fi
+                done < <(grep -o 'conflicts with [^ ]*' <<< "$out" | cut -d' ' -f3 | sort -u)
+                if [ ${#extra[@]} -gt 0 ]; then
+                  echo "Neuer Versuch zusammen mit: ${extra[*]}"
+                  composer update "$p" "${extra[@]}" -w --minimal-changes --no-install --no-scripts || true
+                fi
+              else
+                echo "$out"
+              fi
+              echo "::endgroup::"
+            done
+            if [ "$(sha1sum composer.lock)" = "$before" ]; then break; fi
           done
 
       - name: 'Spur shopware: neueste Version innerhalb der Major-Version'
@@ -156,7 +177,17 @@ jobs:
           reqs=(); for p in "${pkgs[@]}"; do reqs+=("$p:~$major.0"); done
           composer require "${reqs[@]}" --no-update
 
-          if composer update "${pkgs[@]}" -W --minimal-changes --no-install --no-scripts; then
+          # Alle Pakete freigeben: Eine neue Minor-Version braucht oft neuere Versionen von Paketen,
+          # die nicht von shopware/* abhängen (z. B. Plugin-Bundles). --minimal-changes ändert nur das Nötige.
+          # Ausgeschlossene Pakete bleiben auf ihrer gelockten Version.
+          withs=()
+          for p in $EXCLUDE; do
+            if v=$(composer show --locked --format=json "$p" 2>/dev/null); then
+              withs+=(--with "$p:$(jq -r '.versions[0]' <<< "$v")")
+            fi
+          done
+
+          if composer update -W --minimal-changes --no-install --no-scripts "${withs[@]}"; then
             # Ursprüngliche Constraints behalten, wenn sie die neue Version zulassen; sonst exakt pinnen
             pins=()
             for p in "${pkgs[@]}"; do
