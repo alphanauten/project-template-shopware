@@ -1,0 +1,111 @@
+# Entscheidet, ob main automatisch nach Produktion darf. Nur wenn ALLES zutrifft:
+#
+#   - Wochentag und Uhrzeit liegen im Zeitfenster, heute ist kein Freeze-Tag
+#   - Produktion wurde schon einmal erfolgreich deployt (GitHub-Deployments, Environment "production")
+#   - zwischen Produktion und main liegen nur Sicherheitsupdates der Spur "dependencies":
+#     nur composer.json/composer.lock geändert, nur Commits "Sicherheitsupdates…",
+#     shopware/core unverändert (ein Shopware-Update braucht eine Freigabe)
+#   - der Staging-Deploy mit Smoke-Test für genau diesen Commit war erfolgreich
+#
+# Alles andere (Entwicklungsstand auf main, Shopware-Update) deployt nur ein Mensch:
+# "Deployment to Production" von Hand starten.
+
+name: Autodeploy-Gate
+
+on:
+  workflow_call:
+    inputs:
+      staging_workflow:
+        type: string
+        default: deploy-staging.yml
+        description: 'Workflow-Datei des Staging-Deploys, dessen Ergebnis für den Commit grün sein muss'
+      days:
+        type: string
+        default: '1-4'
+        description: 'Wochentage von-bis (1 = Montag), z. B. 1-4 = Mo–Do'
+      hours:
+        type: string
+        default: '8-14'
+        description: 'Stunden von-bis in der Zeitzone, z. B. 8-14 = 08:00–14:59'
+      freeze:
+        type: string
+        default: ''
+        description: 'Freeze-Zeiträume, kommagetrennt: 2026-11-26..2026-12-01,2026-12-20..2027-01-06'
+      timezone:
+        type: string
+        default: Europe/Berlin
+    outputs:
+      deploy:
+        description: "'true', wenn automatisch deployt werden darf"
+        value: ${{ jobs.gate.outputs.deploy }}
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      deployments: read
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Prüfen
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_WORKFLOW: ${{ inputs.staging_workflow }}
+          DAYS: ${{ inputs.days }}
+          HOURS: ${{ inputs.hours }}
+          FREEZE: ${{ inputs.freeze }}
+          TZONE: ${{ inputs.timezone }}
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Kein automatischer Deploy: $1" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          in_range() { [ "$1" -ge "${2%-*}" ] && [ "$1" -le "${2#*-}" ]; }
+
+          dow=$(TZ=$TZONE date +%u); hour=$(TZ=$TZONE date +%-H); today=$(TZ=$TZONE date +%F)
+          in_range "$dow" "$DAYS"   || skip "Wochentag $dow liegt nicht in $DAYS"
+          in_range "$hour" "$HOURS" || skip "$hour Uhr liegt nicht im Zeitfenster $HOURS"
+          IFS=',' read -ra ranges <<< "${FREEZE// /}"
+          for r in "${ranges[@]}"; do
+            from=${r%..*}; to=${r#*..}
+            if [[ ! "$today" < "$from" && ! "$today" > "$to" ]]; then skip "Freeze $r"; fi
+          done
+
+          # Letzter erfolgreicher Produktions-Deploy (die Liste ist nach Erstellung absteigend sortiert)
+          prod=''
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=30" --jq '.[].id'); do
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')" = success ]; then
+              prod=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id" --jq '.sha'); break
+            fi
+          done
+          main=$(git rev-parse HEAD)
+          [ -n "$prod" ]        || skip "noch kein erfolgreicher Produktions-Deploy"
+          [ "$prod" != "$main" ] || skip "Produktion ist auf dem Stand von main"
+          git cat-file -e "$prod^{commit}" 2>/dev/null || skip "Produktions-Commit $prod ist nicht in der Historie von main"
+
+          others=$(git diff --name-only "$prod" "$main" | grep -vxE 'composer\.(json|lock)' || true)
+          [ -z "$others" ] || skip "main enthält weitere Änderungen (${others//$'\n'/, }). Freigabe nötig."
+          foreign=$(git log --format=%s "$prod..$main" \
+            | grep -vE '^(Sicherheitsupdates|Merge pull request #[0-9]+ from [^ ]+/security-updates$)' || true)
+          [ -z "$foreign" ] || skip "main enthält Commits außer Sicherheitsupdates (${foreign//$'\n'/; }). Freigabe nötig."
+
+          core() { git show "$1:composer.lock" | jq -r '.packages[] | select(.name == "shopware/core") | .version'; }
+          [ "$(core "$prod")" = "$(core "$main")" ] || skip "Shopware-Update $(core "$prod") → $(core "$main"). Freigabe nötig."
+
+          staging=$(gh run list --workflow "$STAGING_WORKFLOW" --commit "$main" --limit 1 --json conclusion --jq '.[0].conclusion // "nicht gelaufen"')
+          [ "$staging" = success ] || skip "Staging-Deploy mit Smoke-Test für ${main:0:8}: $staging"
+
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+          echo "Automatischer Deploy: ${prod:0:8} → ${main:0:8} (nur Sicherheitsupdates, Staging grün)" | tee -a "$GITHUB_STEP_SUMMARY"

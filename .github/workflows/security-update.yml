@@ -1,0 +1,50 @@
+name: Security-Updates
+# Täglich zwei PRs (siehe reusable-security-update.yml):
+#   "Sicherheitsupdates: …"  Security Plugin + gemeldete Fremdpakete
+#   "Shopware-Update …"      neueste Shopware-Version der Major-Version
+#
+# Mit Staging (STAGING_URL gesetzt): Merge → Staging; Sicherheitsupdates danach automatisch nach
+#   Produktion (SECURITY_AUTODEPLOY), Shopware-Updates mit Freigabe.
+# Ohne Staging: Merge → direkt Produktion. Automatischer Merge nur im Zeitfenster, Shopware-Updates nie.
+#
+# Einrichtung pro Projekt (Settings > Secrets and variables > Actions):
+#   Secrets    SHOPWARE_PACKAGES_TOKEN, SECURITY_BOT_APP_ID, SECURITY_BOT_PRIVATE_KEY (gern auf Org-Ebene),
+#              STAGING_BASIC_AUTH / PRODUCTION_BASIC_AUTH ("user:passwort", nur falls nötig)
+#   Variablen  PRODUCTION_URL                        Ziel des Smoke-Tests nach dem Produktions-Deploy (Pflicht)
+#              STAGING_URL                           nur mit Staging; schaltet die Betriebsart um
+#              SECURITY_AUTOMERGE=true               PR "Sicherheitsupdates" automatisch mergen
+#              SHOPWARE_AUTOMERGE=true               PR "Shopware-Update" automatisch mergen (nur mit Staging)
+#              SECURITY_AUTODEPLOY=true              mit Staging: Sicherheitsupdates automatisch nach Produktion
+#              AUTODEPLOY_DAYS=1-4, AUTODEPLOY_HOURS=8-14   Zeitfenster (Europe/Berlin), das sind die Standardwerte
+#              DEPLOY_FREEZE=2026-11-26..2026-12-01,…       kein automatischer Produktions-Deploy bzw. Merge
+#              SECURITY_UPDATE_EXCLUDE="vendor/a vendor/b"  Pakete nie automatisch aktualisieren
+#   php_version unten (und in deploy-production.yml) = PHP-Version des Servers. Kein config.platform.php.
+# Ein Projekt ganz ausnehmen: diesen Workflow unter Actions deaktivieren.
+on:
+  schedule:
+    # Mo–Fr 07:17 UTC = 08:17 (Winter) / 09:17 (Sommer) Berlin. Ohne Staging muss der Lauf im Zeitfenster
+    # liegen, sonst wird nie automatisch gemergt; bei eigenem AUTODEPLOY_HOURS die Uhrzeit anpassen.
+    - cron: '17 7 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: security-update
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: ${{ github.repository != 'alphanauten/project-template-shopware' }}
+    uses: alphanauten/project-template-shopware/.github/workflows/reusable-security-update.yml@v1
+    with:
+      php_version: '8.3'   # PHP-Version des Servers (Minor)
+      exclude_packages: ${{ vars.SECURITY_UPDATE_EXCLUDE }}
+      automerge_dependencies: ${{ vars.SECURITY_AUTOMERGE == 'true' }}
+      automerge_shopware: ${{ vars.SHOPWARE_AUTOMERGE == 'true' }}
+      staging: ${{ vars.STAGING_URL != '' }}
+      days: ${{ vars.AUTODEPLOY_DAYS || '1-4' }}
+      hours: ${{ vars.AUTODEPLOY_HOURS || '8-14' }}
+      freeze: ${{ vars.DEPLOY_FREEZE }}
+    secrets: inherit

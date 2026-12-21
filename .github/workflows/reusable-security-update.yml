@@ -1,0 +1,402 @@
+# Sicherheitsupdates als Pull Requests, in zwei Spuren mit je eigenem PR:
+#
+#   dependencies  Security Plugin und von `composer audit` gemeldete Fremdpakete (nicht shopware/*).
+#                 Kommt fast täglich, geringes Risiko.
+#   shopware      shopware/* auf die neueste Version innerhalb der Major-Version (z. B. 6.7.x).
+#                 Shopware schließt Lücken nur in neuen Minor-Versionen (6.7.17.1 statt 6.7.12.x).
+#
+# Zwei Betriebsarten (Eingabe `staging`, im Aufrufer aus vars.STAGING_URL abgeleitet):
+#   mit Staging   Merge → Staging. Sicherheitsupdates dürfen danach automatisch nach Produktion
+#                 (reusable-autodeploy-gate.yml), Shopware-Updates brauchen eine Freigabe.
+#   ohne Staging  Merge → direkt Produktion. Automatisch gemergt wird deshalb nur im Zeitfenster
+#                 und außerhalb des Freeze, und ein Shopware-Update nie.
+#
+# Composer löst gegen das PHP auf, das dieser Workflow installiert (`php_version`). Es muss zur
+# Minor-Version des Servers passen, wie in reusable-deploy.yml. config.platform.php ist nicht nötig
+# und laut Shopware bei Flex-Projekten zu entfernen.
+#
+# Vor dem PR baut der Workflow das Projekt wie beim Deploy (shopware-cli project ci, ohne Upload).
+# Scheitert der Build, kommt der PR mit Hinweis und Label build-failed und wird nie automatisch gemergt.
+# So landet ein Update, das den Build bricht, nicht auf main.
+#
+# Deployt nicht selbst: Nach dem Merge deployt deploy-staging.yml.
+#
+# Secrets (am besten auf Organisationsebene, im Aufrufer `secrets: inherit`):
+#   SHOPWARE_PACKAGES_TOKEN   Token für packages.shopware.com
+#   SECURITY_BOT_APP_ID       GitHub App (Contents + Pull requests: write). Ein PR, der mit dem
+#   SECURITY_BOT_PRIVATE_KEY  GITHUB_TOKEN erstellt wird, würde keine Checks und keinen Deploy auslösen.
+
+name: Security-Update
+
+on:
+  workflow_call:
+    inputs:
+      php_version:
+        type: string
+        default: '8.3'
+      node_version:
+        type: string
+        default: '20'
+        description: 'Node-Version für den Build-Check (wie in reusable-deploy.yml)'
+      composer_version:
+        type: string
+        default: 'v2'
+        description: 'Composer-Version für setup-php, z. B. 2.8.12 zum Festsetzen (mindestens 2.7 wegen --minimal-changes)'
+      security_plugin_package:
+        type: string
+        default: store.shopware.com/swagplatformsecurity
+      update_shopware:
+        type: boolean
+        default: true
+        description: 'Spur "shopware" ausführen'
+      exclude_packages:
+        type: string
+        default: ''
+        description: 'Leerzeichen-getrennte Pakete, die nie automatisch aktualisiert werden'
+      automerge_dependencies:
+        type: boolean
+        default: false
+      automerge_shopware:
+        type: boolean
+        default: false
+      staging:
+        type: boolean
+        default: true
+        description: 'false: ein Merge deployt direkt nach Produktion (kein Staging)'
+      days:
+        type: string
+        default: '1-4'
+        description: 'Ohne Staging: Wochentage, an denen automatisch gemergt wird (1 = Montag)'
+      hours:
+        type: string
+        default: '8-14'
+        description: 'Ohne Staging: Stunden, in denen automatisch gemergt wird (Zeitzone timezone)'
+      freeze:
+        type: string
+        default: ''
+        description: 'Ohne Staging: kein automatischer Merge in diesen Zeiträumen, z. B. 2026-12-20..2027-01-06'
+      timezone:
+        type: string
+        default: Europe/Berlin
+    secrets:
+      SHOPWARE_PACKAGES_TOKEN:
+        required: true
+      SECURITY_BOT_APP_ID:
+        required: true
+      SECURITY_BOT_PRIVATE_KEY:
+        required: true
+
+jobs:
+  update:
+    name: ${{ matrix.lane }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.update_shopware && '["dependencies","shopware"]' || '["dependencies"]') }}
+    env:
+      COMPOSER_AUTH: '{"bearer":{"packages.shopware.com":"${{ secrets.SHOPWARE_PACKAGES_TOKEN }}"}}'
+      COMPOSER_NO_INTERACTION: '1'
+      PLUGIN_PACKAGE: ${{ inputs.security_plugin_package }}
+      EXCLUDE: ${{ inputs.exclude_packages }}
+      LANE: ${{ matrix.lane }}
+      STAGING: ${{ inputs.staging }}
+      BODY: ${{ github.workspace }}/../pr-body.md
+
+    steps:
+      - name: App-Token erzeugen
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.SECURITY_BOT_APP_ID }}
+          private-key: ${{ secrets.SECURITY_BOT_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          extensions: ctype, curl, dom, fileinfo, gd, iconv, intl, json, mbstring, openssl, pcre, pdo, pdo_mysql, phar, simplexml, sodium, xml, zip, zlib
+          tools: composer:${{ inputs.composer_version }}
+          coverage: none
+
+      - name: Ausgangsstand sichern
+        run: |
+          cp composer.json composer.lock "$RUNNER_TEMP/"
+          composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-before.json" || true
+          : > "$BODY"
+
+      # Alle Updates nur im Lockfile (--no-install, --no-scripts); getestet wird im Build-Check und auf Staging.
+      # --minimal-changes: Unterabhängigkeiten ändern sich nur, wenn es nötig ist (Composer >= 2.7).
+      - name: 'Spur dependencies: Security Plugin und gemeldete Pakete'
+        if: matrix.lane == 'dependencies'
+        run: |
+          excluded() { [[ " $EXCLUDE " == *" $1 "* ]]; }
+
+          if ! jq -e --arg p "$PLUGIN_PACKAGE" '.require[$p]' composer.json > /dev/null; then
+            echo "::warning::$PLUGIN_PACKAGE ist nicht in composer.json. Bitte einmalig einrichten."
+            echo "> ⚠️ Security Plugin \`$PLUGIN_PACKAGE\` ist in diesem Projekt nicht installiert." >> "$BODY"
+          elif ! excluded "$PLUGIN_PACKAGE"; then
+            # Ein Fehler hier (z. B. Lizenz abgelaufen) darf die übrigen Updates nicht verhindern
+            composer update "$PLUGIN_PACKAGE" -w --minimal-changes --no-install --no-scripts \
+              || echo "> ⚠️ Security Plugin konnte nicht aktualisiert werden (Lizenz/Token oder Konflikt)." >> "$BODY"
+          fi
+
+          # Wiederholen, solange sich etwas tut: Manche Updates gehen erst, wenn ein anderes Paket
+          # schon neuer ist (z. B. symfony/http-kernel 7.4.27 verlangt symfony/serializer >= 7.4.27).
+          for pass in 1 2 3 4 5; do
+            before=$(sha1sum composer.lock)
+            composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-mid.json" || true
+            # shopware/* gehört in die Spur "shopware"
+            mapfile -t pkgs < <(jq -r '.advisories | keys[]' "$RUNNER_TEMP/audit-mid.json" | grep -v '^shopware/' || true)
+            for p in "${pkgs[@]}"; do
+              if excluded "$p"; then
+                if [ "$pass" = 1 ]; then echo "> ℹ️ \`$p\` ist ausgeschlossen (exclude_packages) und wurde nicht aktualisiert." >> "$BODY"; fi
+                continue
+              fi
+              echo "::group::composer update $p (Durchgang $pass)"
+              # Einzeln, damit ein blockiertes Paket die anderen nicht aufhält. Ob es geklappt hat,
+              # zeigt das Audit danach (composer endet auch ohne Fehler, wenn sich nichts ändert).
+              if ! out=$(composer update "$p" -w --minimal-changes --no-install --no-scripts 2>&1); then
+                echo "$out"
+                # Die neue Version kollidiert oft mit einem Paket ohne eigene Lücke, das deshalb nicht
+                # aktualisiert wird (framework-bundle 7.4.27 "conflicts with symfony/console <7.4.15").
+                # Einmal mit diesen Paketen zusammen versuchen; shopware/* bleibt Sache der anderen Spur.
+                extra=()
+                while read -r c; do
+                  if [[ $c != shopware/* ]] && ! excluded "$c"; then extra+=("$c"); fi
+                done < <(grep -o 'conflicts with [^ ]*' <<< "$out" | cut -d' ' -f3 | sort -u)
+                if [ ${#extra[@]} -gt 0 ]; then
+                  echo "Neuer Versuch zusammen mit: ${extra[*]}"
+                  composer update "$p" "${extra[@]}" -w --minimal-changes --no-install --no-scripts || true
+                fi
+              else
+                echo "$out"
+              fi
+              echo "::endgroup::"
+            done
+            if [ "$(sha1sum composer.lock)" = "$before" ]; then break; fi
+          done
+
+      - name: 'Spur shopware: neueste Version innerhalb der Major-Version'
+        if: matrix.lane == 'shopware'
+        run: |
+          excluded() { [[ " $EXCLUDE " == *" $1 "* ]]; }
+          # Prüft eine Version gegen einen Constraint mit Composers eigener Semver-Bibliothek
+          satisfies() {
+            php -r 'Phar::loadPhar($argv[1], "composer.phar"); require "phar://composer.phar/vendor/autoload.php";
+                    exit(Composer\Semver\Semver::satisfies($argv[2], $argv[3]) ? 0 : 1);' "$(command -v composer)" "$1" "$2"
+          }
+
+          pkgs=()
+          for p in shopware/core shopware/administration shopware/storefront shopware/elasticsearch; do
+            if jq -e --arg p "$p" '.require[$p]' composer.json > /dev/null && ! excluded "$p"; then pkgs+=("$p"); fi
+          done
+          if [ ${#pkgs[@]} -eq 0 ]; then
+            exit 0
+          fi
+
+          core=$(composer show --locked --format=json shopware/core | jq -r '.versions[0]')
+          major=$(echo "${core#v}" | cut -d. -f1-2)          # v6.7.12.2 -> 6.7
+          orig=$(jq -c '.require' composer.json)
+
+          # Vorübergehend die ganze Major-Version zulassen (~6.7.0); ein Major-Upgrade bleibt Handarbeit
+          reqs=(); for p in "${pkgs[@]}"; do reqs+=("$p:~$major.0"); done
+          composer require "${reqs[@]}" --no-update
+
+          # Alle Pakete freigeben: Eine neue Minor-Version braucht oft neuere Versionen von Paketen,
+          # die nicht von shopware/* abhängen (z. B. Plugin-Bundles). --minimal-changes ändert nur das Nötige.
+          # Ausgeschlossene Pakete bleiben auf ihrer gelockten Version.
+          withs=()
+          for p in $EXCLUDE; do
+            if v=$(composer show --locked --format=json "$p" 2>/dev/null); then
+              withs+=(--with "$p:$(jq -r '.versions[0]' <<< "$v")")
+            fi
+          done
+
+          if composer update -W --minimal-changes --no-install --no-scripts "${withs[@]}"; then
+            # Ursprüngliche Constraints behalten, wenn sie die neue Version zulassen; sonst exakt pinnen
+            pins=()
+            for p in "${pkgs[@]}"; do
+              c=$(jq -r --arg p "$p" '.[$p]' <<< "$orig")
+              new=$(composer show --locked --format=json "$p" | jq -r '.versions[0]'); new=${new#v}
+              satisfies "$new" "$c" || c=$new
+              pins+=("$p:$c")
+            done
+            composer require "${pins[@]}" --no-update
+            composer update --lock --no-install --no-scripts
+          else
+            echo "::warning::Shopware-Update nicht möglich (Konflikt, z. B. ein Plugin ohne Unterstützung der neuen Version)."
+            echo "> ⚠️ Shopware-Update nicht möglich. Meist unterstützt ein Plugin die neue Version noch nicht: \`composer why-not shopware/core <version>\`" >> "$BODY"
+            cp "$RUNNER_TEMP/composer.json" "$RUNNER_TEMP/composer.lock" .
+          fi
+
+      # Ohne Änderung gibt es keinen PR, also auch nichts zu bauen
+      - name: Lockfile geändert?
+        id: changed
+        run: |
+          if cmp -s composer.lock "$RUNNER_TEMP/composer.lock"; then
+            echo "lock=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "lock=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node
+        if: steps.changed.outputs.lock == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install Shopware CLI
+        if: steps.changed.outputs.lock == 'true'
+        uses: shopware/shopware-cli-action@v3
+
+      # Derselbe Build wie in reusable-deploy.yml: Composer-Install, Container-Warmup, Admin- und
+      # Storefront-Build. Findet z. B. inkompatible Pakete, die erst beim Laden der Klassen abstürzen.
+      # Fehler, die eine Datenbank oder echte Seitenaufrufe brauchen, findet erst Staging.
+      - name: Build-Check
+        id: build
+        if: steps.changed.outputs.lock == 'true'
+        env:
+          NODE_OPTIONS: --openssl-legacy-provider
+        run: |
+          set -o pipefail
+          if shopware-cli project ci . 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Build mit den neuen Paketen fehlgeschlagen. Der PR wird nicht automatisch gemergt."
+            {
+              echo "> [!CAUTION]"
+              echo "> **Build fehlgeschlagen.** Mit diesen Paketen lässt sich das Projekt nicht bauen; nach dem Merge würde jeder Deploy scheitern. Nicht mergen, bevor das gelöst ist (z. B. Paket in \`SECURITY_UPDATE_EXCLUDE\` oder Version festhalten)."
+              echo
+              echo '```'
+              grep -iE 'error|fatal|exception|failed' "$RUNNER_TEMP/build.log" | tail -n 15 || tail -n 15 "$RUNNER_TEMP/build.log"
+              echo '```'
+              echo
+            } >> "$BODY"
+          fi
+
+      - name: PR-Titel und Beschreibung
+        id: meta
+        run: |
+          composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-after.json" || true
+
+          # Behobene Advisories = vorher gemeldet, nachher nicht mehr
+          fixed=$(jq -n --slurpfile a "$RUNNER_TEMP/audit-before.json" --slurpfile b "$RUNNER_TEMP/audit-after.json" '
+            def ids(x): [x.advisories[]?[]? | {id: .advisoryId, sev: (.severity // "unbekannt")}] | unique;
+            ids($a[0]) - ids($b[0])')
+          n=$(jq 'length' <<< "$fixed")
+          severe=$(jq '[.[] | select(.sev == "critical" or .sev == "high")] | length' <<< "$fixed")
+
+          if [ "$LANE" = shopware ]; then
+            v() { jq -r '.packages[] | select(.name == "shopware/core") | .version' "$1"; }
+            title="Shopware-Update $(v "$RUNNER_TEMP/composer.lock") → $(v composer.lock): $n Lücken behoben ($severe kritisch/hoch)"
+          else
+            # Präfix "Sicherheitsupdates" erkennt das Autodeploy-Gate; nicht ändern
+            title="Sicherheitsupdates: $n Lücken behoben ($severe kritisch/hoch)"
+          fi
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+
+          mapfile -t still < <(jq -r '.advisories | keys[]' "$RUNNER_TEMP/audit-after.json" \
+            | if [ "$LANE" = shopware ]; then grep '^shopware/'; else grep -v '^shopware/'; fi || true)
+          if [ ${#still[@]} -gt 0 ]; then
+            echo "> ⚠️ Weiterhin betroffen (\`composer why-not <paket> <version>\`): ${still[*]}" >> "$BODY"
+          fi
+
+          {
+            echo
+            echo "## Geänderte Pakete"
+            echo
+            echo "| Paket | vorher | nachher |"
+            echo "|---|---|---|"
+            jq -rn --slurpfile a "$RUNNER_TEMP/composer.lock" --slurpfile b composer.lock '
+              def versions(l): ([l.packages[]?, l["packages-dev"][]?] | map({(.name): .version}) | add) // {};
+              versions($a[0]) as $old | versions($b[0]) as $new
+              | (($old + $new) | keys[]) as $k
+              | select($old[$k] != $new[$k])
+              | "| \($k) | \($old[$k] // "–") | \($new[$k] // "entfernt") |"'
+            echo
+            echo "## Behobene Advisories ($n)"
+            echo
+            jq -r '.[] | "- \(.id) (\(.sev))"' <<< "$fixed"
+            echo
+            echo "---"
+            if [ "$STAGING" != true ]; then
+              echo "**Kein Staging:** Der Merge deployt direkt nach Produktion, danach Smoke-Test (bei Fehler automatischer Rollback)."
+            elif [ "$LANE" = shopware ]; then
+              echo "Nach dem Merge: Staging-Deploy und Smoke-Test. **Produktion braucht eine Freigabe:** Deployment to Production von Hand starten."
+            else
+              echo "Nach dem Merge: Staging-Deploy und Smoke-Test, danach automatisch nach Produktion im Zeitfenster (wenn SECURITY_AUTODEPLOY aktiv ist)."
+            fi
+          } >> "$BODY"
+          cat "$BODY" >> "$GITHUB_STEP_SUMMARY"
+
+      # Ohne Änderung wird kein PR angelegt; ein offener PR wird aktualisiert bzw. geschlossen.
+      - name: Pull Request erstellen/aktualisieren
+        id: pr
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ steps.app.outputs.token }}
+          branch: ${{ matrix.lane == 'shopware' && 'shopware-update' || 'security-updates' }}
+          delete-branch: true
+          add-paths: |
+            composer.json
+            composer.lock
+          commit-message: ${{ steps.meta.outputs.title }}
+          title: ${{ steps.meta.outputs.title }}
+          body-path: ${{ env.BODY }}
+          labels: |
+            security
+            ${{ matrix.lane }}
+            ${{ steps.build.outputs.ok == 'false' && 'build-failed' || '' }}
+
+      # Ein offener PR kann aus einem früheren Lauf noch auf Auto-Merge stehen (wartet auf Pflicht-Checks)
+      - name: Auto-Merge abschalten (Build fehlgeschlagen)
+        if: steps.pr.outputs.pull-request-number != '' && steps.build.outputs.ok == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR" --disable-auto || true
+
+      # Mit Branch Protection wartet der Merge auf die Pflicht-Checks, sonst wird sofort gemergt.
+      # Mit Staging folgt der Staging-Deploy, ohne Staging direkt der Produktions-Deploy.
+      - name: Mergen
+        if: >-
+          steps.pr.outputs.pull-request-number != '' &&
+          steps.build.outputs.ok == 'true' &&
+          ((matrix.lane == 'dependencies' && inputs.automerge_dependencies) ||
+           (matrix.lane == 'shopware' && inputs.automerge_shopware && inputs.staging))
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          DAYS: ${{ inputs.days }}
+          HOURS: ${{ inputs.hours }}
+          FREEZE: ${{ inputs.freeze }}
+          TZONE: ${{ inputs.timezone }}
+        run: |
+          # Ohne Staging ist der Merge zugleich der Produktions-Deploy: nur im Zeitfenster, nicht im Freeze.
+          # Außerhalb bleibt der PR offen; der nächste Lauf aktualisiert ihn und versucht es erneut.
+          # ponytail: dieselbe Fensterlogik steht in reusable-autodeploy-gate.yml; Änderungen in beiden nachziehen
+          if [ "$STAGING" != true ]; then
+            in_range() { [ "$1" -ge "${2%-*}" ] && [ "$1" -le "${2#*-}" ]; }
+            dow=$(TZ=$TZONE date +%u); hour=$(TZ=$TZONE date +%-H); today=$(TZ=$TZONE date +%F)
+            why=''
+            in_range "$dow" "$DAYS"   || why="Wochentag $dow liegt nicht in $DAYS"
+            in_range "$hour" "$HOURS" || why="$hour Uhr liegt nicht im Zeitfenster $HOURS"
+            IFS=',' read -ra ranges <<< "${FREEZE// /}"
+            for r in "${ranges[@]}"; do
+              from=${r%..*}; to=${r#*..}
+              if [[ ! "$today" < "$from" && ! "$today" > "$to" ]]; then why="Freeze $r"; fi
+            done
+            if [ -n "$why" ]; then
+              echo "Kein automatischer Merge (ohne Staging = Produktions-Deploy): $why" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          gh pr merge "$PR" --auto --squash --subject "$TITLE (#$PR)" \
+            || gh pr merge "$PR" --squash --subject "$TITLE (#$PR)"

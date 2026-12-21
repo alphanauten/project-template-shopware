@@ -1,0 +1,59 @@
+# Setzt eine Umgebung auf das vorige Deployer-Release zurück (Symlink current → vorheriges Release)
+# und leert den OPcache. Läuft in deploy-production.yml automatisch, wenn der Smoke-Test nach einem
+# Deploy scheitert.
+#
+# Grenze: Datenbank-Migrationen des fehlgeschlagenen Releases werden nicht zurückgedreht. Bei reinen
+# Paket-Updates ist das selten relevant, nach einem Shopware-Update kann es das sein.
+
+name: Rollback
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      php_version:
+        type: string
+        default: '8.3'
+    secrets:
+      DEPLOYMENT_SSH_KEY:
+        required: true
+
+jobs:
+  rollback:
+    name: ${{ inputs.environment }}
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          coverage: none
+
+      # Ohne vendor/ lädt die Action deployer.phar in der Version aus composer.lock
+      - name: Vorheriges Release aktivieren
+        uses: deployphp/action@v1
+        with:
+          dep: rollback ${{ inputs.environment }}
+          private-key: ${{ secrets.DEPLOYMENT_SSH_KEY }}
+
+      # Der OPcache-Hook in deploy.php hängt an deploy:symlink und greift beim Rollback nicht
+      - name: OPcache leeren
+        uses: deployphp/action@v1
+        with:
+          dep: cachetool:clear:opcache ${{ inputs.environment }}
+          private-key: ${{ secrets.DEPLOYMENT_SSH_KEY }}
+
+      - name: Zusammenfassung
+        run: |
+          {
+            echo "### ⏪ Rollback auf ${{ inputs.environment }}"
+            echo "Der Smoke-Test ist nach dem Deploy von ${GITHUB_SHA:0:8} gescheitert. Live ist wieder das vorige Release."
+            echo "**main ist damit nicht live.** Fehler beheben und neu deployen."
+          } >> "$GITHUB_STEP_SUMMARY"
