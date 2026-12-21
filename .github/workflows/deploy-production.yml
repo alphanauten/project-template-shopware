@@ -56,6 +56,8 @@ jobs:
 
   smoke:
     needs: build
+    # Ohne eigene Bedingung übersprungen, sobald das Gate übersprungen wird (manueller Start, Push)
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-smoke-test.yml@v1
     with:
       url: ${{ vars.PRODUCTION_URL }}
