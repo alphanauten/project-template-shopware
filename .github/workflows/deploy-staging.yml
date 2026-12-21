@@ -18,6 +18,7 @@ jobs:
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-deploy.yml@v1
     with:
       environment: "staging"
+      php_version: '8.3'   # PHP-Version des Servers (Minor), wie in deploy-production.yml
     secrets: inherit
 
   # Ein grüner Lauf dieses Workflows ist die Voraussetzung für den automatischen Produktions-Deploy

@@ -21,8 +21,9 @@
 #
 # Deployt nicht selbst: Nach dem Merge deployt deploy-staging.yml.
 #
-# Secrets (am besten auf Organisationsebene, im Aufrufer `secrets: inherit`):
-#   SHOPWARE_PACKAGES_TOKEN   Token für packages.shopware.com
+# Secrets (im Aufrufer `secrets: inherit`):
+#   SHOPWARE_PACKAGES_TOKEN   Composer-Token des Shops für packages.shopware.com, als Repository-Secret.
+#                             Der Job hat kein Environment und sieht Environment-Secrets nicht.
 #   SECURITY_BOT_APP_ID       GitHub App (Contents + Pull requests: write). Ein PR, der mit dem
 #   SECURITY_BOT_PRIVATE_KEY  GITHUB_TOKEN erstellt wird, würde keine Checks und keinen Deploy auslösen.
 

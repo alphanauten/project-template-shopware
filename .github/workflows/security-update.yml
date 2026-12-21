@@ -8,7 +8,9 @@ name: Security-Updates
 # Ohne Staging: Merge → direkt Produktion. Automatischer Merge nur im Zeitfenster, Shopware-Updates nie.
 #
 # Einrichtung pro Projekt (Settings > Secrets and variables > Actions):
-#   Secrets    SHOPWARE_PACKAGES_TOKEN, SECURITY_BOT_APP_ID, SECURITY_BOT_PRIVATE_KEY (gern auf Org-Ebene),
+#   Secrets    SHOPWARE_PACKAGES_TOKEN  Composer-Token dieses Shops als Repository-Secret (nicht nur im
+#                                       Environment: dieser Workflow läuft ohne Environment)
+#              SECURITY_BOT_APP_ID, SECURITY_BOT_PRIVATE_KEY (auf Org-Ebene, Repo-Zugriff freigeben)
 #              STAGING_BASIC_AUTH / PRODUCTION_BASIC_AUTH ("user:passwort", nur falls nötig)
 #   Variablen  PRODUCTION_URL                        Ziel des Smoke-Tests nach dem Produktions-Deploy (Pflicht)
 #              STAGING_URL                           nur mit Staging; schaltet die Betriebsart um
