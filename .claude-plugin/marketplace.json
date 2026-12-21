@@ -1,0 +1,12 @@
+{
+  "name": "alphanauten-shopware",
+  "owner": { "name": "Alphanauten" },
+  "metadata": { "description": "Claude-Code-Skills zum Shopware-Projekt-Template von Alphanauten" },
+  "plugins": [
+    {
+      "name": "shopware-security-updates",
+      "source": "./plugins/shopware-security-updates",
+      "description": "Richtet die automatischen Sicherheitsupdates aus project-template-shopware in Shopware-6-Projekten ein (mit und ohne Staging)."
+    }
+  ]
+}

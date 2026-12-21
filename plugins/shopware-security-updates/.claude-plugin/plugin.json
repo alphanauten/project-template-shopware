@@ -1,0 +1,6 @@
+{
+  "name": "shopware-security-updates",
+  "description": "Richtet die automatischen Sicherheitsupdates aus project-template-shopware in Shopware-6-Projekten ein (mit und ohne Staging).",
+  "version": "1.0.0",
+  "author": { "name": "Alphanauten" }
+}
