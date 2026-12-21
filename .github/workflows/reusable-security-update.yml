@@ -1,11 +1,19 @@
 # Sicherheitsupdates als Pull Requests, in zwei Spuren mit je eigenem PR:
 #
 #   dependencies  Security Plugin und von `composer audit` gemeldete Fremdpakete (nicht shopware/*).
-#                 Kommt fast täglich, geringes Risiko. Darf nach grünem Staging automatisch nach
-#                 Produktion (reusable-autodeploy-gate.yml).
+#                 Kommt fast täglich, geringes Risiko.
 #   shopware      shopware/* auf die neueste Version innerhalb der Major-Version (z. B. 6.7.x).
 #                 Shopware schließt Lücken nur in neuen Minor-Versionen (6.7.17.1 statt 6.7.12.x).
-#                 Läuft bis Staging; Produktion braucht eine Freigabe (manueller Deploy).
+#
+# Zwei Betriebsarten (Eingabe `staging`, im Aufrufer aus vars.STAGING_URL abgeleitet):
+#   mit Staging   Merge → Staging. Sicherheitsupdates dürfen danach automatisch nach Produktion
+#                 (reusable-autodeploy-gate.yml), Shopware-Updates brauchen eine Freigabe.
+#   ohne Staging  Merge → direkt Produktion. Automatisch gemergt wird deshalb nur im Zeitfenster
+#                 und außerhalb des Freeze, und ein Shopware-Update nie.
+#
+# Composer löst gegen das PHP auf, das dieser Workflow installiert (`php_version`). Es muss zur
+# Minor-Version des Servers passen, wie in reusable-deploy.yml. config.platform.php ist nicht nötig
+# und laut Shopware bei Flex-Projekten zu entfernen.
 #
 # Vor dem PR baut der Workflow das Projekt wie beim Deploy (shopware-cli project ci, ohne Upload).
 # Scheitert der Build, kommt der PR mit Hinweis und Label build-failed und wird nie automatisch gemergt.
@@ -51,6 +59,25 @@ on:
       automerge_shopware:
         type: boolean
         default: false
+      staging:
+        type: boolean
+        default: true
+        description: 'false: ein Merge deployt direkt nach Produktion (kein Staging)'
+      days:
+        type: string
+        default: '1-4'
+        description: 'Ohne Staging: Wochentage, an denen automatisch gemergt wird (1 = Montag)'
+      hours:
+        type: string
+        default: '8-14'
+        description: 'Ohne Staging: Stunden, in denen automatisch gemergt wird (Zeitzone timezone)'
+      freeze:
+        type: string
+        default: ''
+        description: 'Ohne Staging: kein automatischer Merge in diesen Zeiträumen, z. B. 2026-12-20..2027-01-06'
+      timezone:
+        type: string
+        default: Europe/Berlin
     secrets:
       SHOPWARE_PACKAGES_TOKEN:
         required: true
@@ -74,6 +101,7 @@ jobs:
       PLUGIN_PACKAGE: ${{ inputs.security_plugin_package }}
       EXCLUDE: ${{ inputs.exclude_packages }}
       LANE: ${{ matrix.lane }}
+      STAGING: ${{ inputs.staging }}
       BODY: ${{ github.workspace }}/../pr-body.md
 
     steps:
@@ -95,14 +123,8 @@ jobs:
           tools: composer:${{ inputs.composer_version }}
           coverage: none
 
-      # Ohne festgelegte PHP-Version löst Composer gegen das PHP des Runners auf und kann Pakete
-      # sperren, die auf dem Server nicht laufen.
       - name: Ausgangsstand sichern
         run: |
-          if ! jq -e '.config.platform.php' composer.json > /dev/null; then
-            echo "::error::composer.json braucht config.platform.php mit der PHP-Version des Servers (composer config platform.php 8.3)."
-            exit 1
-          fi
           cp composer.json composer.lock "$RUNNER_TEMP/"
           composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-before.json" || true
           : > "$BODY"
@@ -303,7 +325,9 @@ jobs:
             jq -r '.[] | "- \(.id) (\(.sev))"' <<< "$fixed"
             echo
             echo "---"
-            if [ "$LANE" = shopware ]; then
+            if [ "$STAGING" != true ]; then
+              echo "**Kein Staging:** Der Merge deployt direkt nach Produktion, danach Smoke-Test (bei Fehler automatischer Rollback)."
+            elif [ "$LANE" = shopware ]; then
               echo "Nach dem Merge: Staging-Deploy und Smoke-Test. **Produktion braucht eine Freigabe:** Deployment to Production von Hand starten."
             else
               echo "Nach dem Merge: Staging-Deploy und Smoke-Test, danach automatisch nach Produktion im Zeitfenster (wenn SECURITY_AUTODEPLOY aktiv ist)."
@@ -339,17 +363,40 @@ jobs:
         run: gh pr merge "$PR" --disable-auto || true
 
       # Mit Branch Protection wartet der Merge auf die Pflicht-Checks, sonst wird sofort gemergt.
-      # Nach dem Merge folgen Staging-Deploy und Smoke-Test.
+      # Mit Staging folgt der Staging-Deploy, ohne Staging direkt der Produktions-Deploy.
       - name: Mergen
         if: >-
           steps.pr.outputs.pull-request-number != '' &&
           steps.build.outputs.ok == 'true' &&
           ((matrix.lane == 'dependencies' && inputs.automerge_dependencies) ||
-           (matrix.lane == 'shopware' && inputs.automerge_shopware))
+           (matrix.lane == 'shopware' && inputs.automerge_shopware && inputs.staging))
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PR: ${{ steps.pr.outputs.pull-request-number }}
           TITLE: ${{ steps.meta.outputs.title }}
+          DAYS: ${{ inputs.days }}
+          HOURS: ${{ inputs.hours }}
+          FREEZE: ${{ inputs.freeze }}
+          TZONE: ${{ inputs.timezone }}
         run: |
+          # Ohne Staging ist der Merge zugleich der Produktions-Deploy: nur im Zeitfenster, nicht im Freeze.
+          # Außerhalb bleibt der PR offen; der nächste Lauf aktualisiert ihn und versucht es erneut.
+          # ponytail: dieselbe Fensterlogik steht in reusable-autodeploy-gate.yml; Änderungen in beiden nachziehen
+          if [ "$STAGING" != true ]; then
+            in_range() { [ "$1" -ge "${2%-*}" ] && [ "$1" -le "${2#*-}" ]; }
+            dow=$(TZ=$TZONE date +%u); hour=$(TZ=$TZONE date +%-H); today=$(TZ=$TZONE date +%F)
+            why=''
+            in_range "$dow" "$DAYS"   || why="Wochentag $dow liegt nicht in $DAYS"
+            in_range "$hour" "$HOURS" || why="$hour Uhr liegt nicht im Zeitfenster $HOURS"
+            IFS=',' read -ra ranges <<< "${FREEZE// /}"
+            for r in "${ranges[@]}"; do
+              from=${r%..*}; to=${r#*..}
+              if [[ ! "$today" < "$from" && ! "$today" > "$to" ]]; then why="Freeze $r"; fi
+            done
+            if [ -n "$why" ]; then
+              echo "Kein automatischer Merge (ohne Staging = Produktions-Deploy): $why" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           gh pr merge "$PR" --auto --squash --subject "$TITLE (#$PR)" \
             || gh pr merge "$PR" --squash --subject "$TITLE (#$PR)"

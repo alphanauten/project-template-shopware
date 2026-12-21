@@ -1,13 +1,25 @@
 name: Deployment to Production
-# Manuell (Actions > Deployment to Production > Run workflow, Branch main): deployt main ohne Gate.
-# Das ist die Freigabe für Shopware-Updates und für alles, was Entwickler auf main gemergt haben.
+# Zwei Betriebsarten, umgeschaltet über die Repository-Variable STAGING_URL:
 #
-# Automatisch: stündlich prüft das Gate, ob zwischen Produktion und main nur Sicherheitsupdates
-# liegen und Staging dafür grün ist, und deployt dann im Zeitfenster. Nur mit SECURITY_AUTODEPLOY=true.
+# Mit Staging (STAGING_URL gesetzt):
+#   Ein Push auf main geht nach Staging (deploy-staging.yml), nicht hierher.
+#   Manuell (Run workflow, Branch main) deployt main ohne Gate: die Freigabe für Shopware-Updates
+#   und für alles, was Entwickler gemergt haben.
+#   Automatisch prüft das Gate stündlich, ob zwischen Produktion und main nur Sicherheitsupdates
+#   liegen und Staging dafür grün ist, und deployt dann im Zeitfenster. Nur mit SECURITY_AUTODEPLOY=true.
+#
+# Ohne Staging (STAGING_URL leer):
+#   Jeder Push auf main deployt direkt nach Produktion. Das Zeitfenster für Sicherheitsupdates
+#   gilt dann beim automatischen Merge (security-update.yml).
+#
+# In beiden Fällen folgt ein Smoke-Test gegen PRODUCTION_URL. Scheitert er, wird automatisch
+# auf das vorige Release zurückgesetzt (reusable-rollback.yml).
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: '7 5-14 * * 1-5'   # stündlich in UTC; Wochentage und Uhrzeit (Europe/Berlin) prüft das Gate
+    - cron: '7 5-14 * * 1-5'   # stündlich in UTC; nur mit Staging, Wochentage und Uhrzeit prüft das Gate
 
 # Eigene Gruppe pro Umgebung; laufende Deploys nicht abbrechen (sonst bleibt der Deployer-Lock stehen)
 concurrency:
@@ -21,7 +33,7 @@ permissions:
 
 jobs:
   gate:
-    if: ${{ github.event_name == 'schedule' && vars.SECURITY_AUTODEPLOY == 'true' }}
+    if: ${{ github.event_name == 'schedule' && vars.STAGING_URL != '' && vars.SECURITY_AUTODEPLOY == 'true' }}
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-autodeploy-gate.yml@v1
     with:
       days: ${{ vars.AUTODEPLOY_DAYS || '1-4' }}
@@ -30,11 +42,16 @@ jobs:
 
   build:
     needs: gate
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.gate.outputs.deploy == 'true') }}
+    if: >-
+      ${{ !cancelled() && github.repository != 'alphanauten/project-template-shopware' && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && vars.STAGING_URL == '') ||
+        needs.gate.outputs.deploy == 'true') }}
     name: Build & Deploy
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-deploy.yml@v1
     with:
       environment: "production"
+      php_version: '8.3'   # PHP-Version des Servers (Minor)
     secrets: inherit
 
   smoke:
@@ -44,3 +61,13 @@ jobs:
       url: ${{ vars.PRODUCTION_URL }}
     secrets:
       BASIC_AUTH: ${{ secrets.PRODUCTION_BASIC_AUTH }}
+
+  # Nur wenn der Deploy durchlief und erst der Smoke-Test scheiterte (nicht bei fehlender PRODUCTION_URL)
+  rollback:
+    needs: [build, smoke]
+    if: ${{ failure() && needs.build.result == 'success' && needs.smoke.result == 'failure' && vars.PRODUCTION_URL != '' }}
+    uses: alphanauten/project-template-shopware/.github/workflows/reusable-rollback.yml@v1
+    with:
+      environment: "production"
+      php_version: '8.3'   # wie beim Build
+    secrets: inherit

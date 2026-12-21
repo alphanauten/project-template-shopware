@@ -1,4 +1,6 @@
 name: Deployment to Staging
+# Nur mit Staging (Repository-Variable STAGING_URL gesetzt). Ohne Staging deployt
+# deploy-production.yml jeden Push auf main direkt nach Produktion.
 on:
   push:
     branches:
@@ -11,6 +13,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ vars.STAGING_URL != '' }}
     name: Build & Deploy
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-deploy.yml@v1
     with:
