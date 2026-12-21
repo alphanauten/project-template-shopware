@@ -7,6 +7,10 @@
 #                 Shopware schließt Lücken nur in neuen Minor-Versionen (6.7.17.1 statt 6.7.12.x).
 #                 Läuft bis Staging; Produktion braucht eine Freigabe (manueller Deploy).
 #
+# Vor dem PR baut der Workflow das Projekt wie beim Deploy (shopware-cli project ci, ohne Upload).
+# Scheitert der Build, kommt der PR mit Hinweis und Label build-failed und wird nie automatisch gemergt.
+# So landet ein Update, das den Build bricht, nicht auf main.
+#
 # Deployt nicht selbst: Nach dem Merge deployt deploy-staging.yml.
 #
 # Secrets (am besten auf Organisationsebene, im Aufrufer `secrets: inherit`):
@@ -22,6 +26,10 @@ on:
       php_version:
         type: string
         default: '8.3'
+      node_version:
+        type: string
+        default: '20'
+        description: 'Node-Version für den Build-Check (wie in reusable-deploy.yml)'
       composer_version:
         type: string
         default: 'v2'
@@ -55,7 +63,7 @@ jobs:
   update:
     name: ${{ matrix.lane }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -99,7 +107,7 @@ jobs:
           composer audit --locked --no-dev --format=json > "$RUNNER_TEMP/audit-before.json" || true
           : > "$BODY"
 
-      # Alle Updates nur im Lockfile (--no-install, --no-scripts); getestet wird auf Staging.
+      # Alle Updates nur im Lockfile (--no-install, --no-scripts); getestet wird im Build-Check und auf Staging.
       # --minimal-changes: Unterabhängigkeiten ändern sich nur, wenn es nötig ist (Composer >= 2.7).
       - name: 'Spur dependencies: Security Plugin und gemeldete Pakete'
         if: matrix.lane == 'dependencies'
@@ -204,6 +212,52 @@ jobs:
             cp "$RUNNER_TEMP/composer.json" "$RUNNER_TEMP/composer.lock" .
           fi
 
+      # Ohne Änderung gibt es keinen PR, also auch nichts zu bauen
+      - name: Lockfile geändert?
+        id: changed
+        run: |
+          if cmp -s composer.lock "$RUNNER_TEMP/composer.lock"; then
+            echo "lock=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "lock=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node
+        if: steps.changed.outputs.lock == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install Shopware CLI
+        if: steps.changed.outputs.lock == 'true'
+        uses: shopware/shopware-cli-action@v3
+
+      # Derselbe Build wie in reusable-deploy.yml: Composer-Install, Container-Warmup, Admin- und
+      # Storefront-Build. Findet z. B. inkompatible Pakete, die erst beim Laden der Klassen abstürzen.
+      # Fehler, die eine Datenbank oder echte Seitenaufrufe brauchen, findet erst Staging.
+      - name: Build-Check
+        id: build
+        if: steps.changed.outputs.lock == 'true'
+        env:
+          NODE_OPTIONS: --openssl-legacy-provider
+        run: |
+          set -o pipefail
+          if shopware-cli project ci . 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Build mit den neuen Paketen fehlgeschlagen. Der PR wird nicht automatisch gemergt."
+            {
+              echo "> [!CAUTION]"
+              echo "> **Build fehlgeschlagen.** Mit diesen Paketen lässt sich das Projekt nicht bauen; nach dem Merge würde jeder Deploy scheitern. Nicht mergen, bevor das gelöst ist (z. B. Paket in \`SECURITY_UPDATE_EXCLUDE\` oder Version festhalten)."
+              echo
+              echo '```'
+              grep -iE 'error|fatal|exception|failed' "$RUNNER_TEMP/build.log" | tail -n 15 || tail -n 15 "$RUNNER_TEMP/build.log"
+              echo '```'
+              echo
+            } >> "$BODY"
+          fi
+
       - name: PR-Titel und Beschreibung
         id: meta
         run: |
@@ -274,12 +328,22 @@ jobs:
           labels: |
             security
             ${{ matrix.lane }}
+            ${{ steps.build.outputs.ok == 'false' && 'build-failed' || '' }}
+
+      # Ein offener PR kann aus einem früheren Lauf noch auf Auto-Merge stehen (wartet auf Pflicht-Checks)
+      - name: Auto-Merge abschalten (Build fehlgeschlagen)
+        if: steps.pr.outputs.pull-request-number != '' && steps.build.outputs.ok == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: gh pr merge "$PR" --disable-auto || true
 
       # Mit Branch Protection wartet der Merge auf die Pflicht-Checks, sonst wird sofort gemergt.
-      # Der eigentliche Test ist der Staging-Deploy mit Smoke-Test.
+      # Nach dem Merge folgen Staging-Deploy und Smoke-Test.
       - name: Mergen
         if: >-
           steps.pr.outputs.pull-request-number != '' &&
+          steps.build.outputs.ok == 'true' &&
           ((matrix.lane == 'dependencies' && inputs.automerge_dependencies) ||
            (matrix.lane == 'shopware' && inputs.automerge_shopware))
         env:
