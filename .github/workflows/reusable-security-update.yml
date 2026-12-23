@@ -219,6 +219,13 @@ jobs:
           done
 
           if composer update -W --minimal-changes --no-install --no-scripts "${withs[@]}"; then
+            # Schon auf der neuesten Version: Die volle Auflösung ändert sonst trotzdem Metadaten im Lock
+            # (z. B. fehlendes published-time), und jeden Morgen käme ein leerer PR "x → x".
+            if [ "$(composer show --locked --format=json shopware/core | jq -r '.versions[0]')" = "$core" ]; then
+              echo "shopware/core ist mit $core schon die neueste $major.x."
+              cp "$RUNNER_TEMP/composer.json" "$RUNNER_TEMP/composer.lock" .
+              exit 0
+            fi
             # Ursprüngliche Constraints behalten, wenn sie die neue Version zulassen; sonst exakt pinnen
             pins=()
             for p in "${pkgs[@]}"; do
