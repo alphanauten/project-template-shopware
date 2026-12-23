@@ -18,6 +18,7 @@ name: Security-Updates
 #              SHOPWARE_AUTOMERGE=true               PR "Shopware-Update" automatisch mergen (nur mit Staging)
 #              SECURITY_AUTODEPLOY=true              mit Staging: Sicherheitsupdates automatisch nach Produktion
 #              AUTODEPLOY_DAYS=1-4, AUTODEPLOY_HOURS=8-14   Zeitfenster (Europe/Berlin), das sind die Standardwerte
+#                                            eigene Werte: auch die Cron-Termine hier und in deploy-production.yml
 #              DEPLOY_FREEZE=2026-11-26..2026-12-01,…       kein automatischer Produktions-Deploy bzw. Merge
 #              SECURITY_UPDATE_EXCLUDE="vendor/a vendor/b"  Pakete nie automatisch aktualisieren
 #   php_version unten (und in deploy-production.yml) = PHP-Version des Servers. Kein config.platform.php.
