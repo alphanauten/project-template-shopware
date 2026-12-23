@@ -5,8 +5,9 @@ name: Deployment to Production
 #   Ein Push auf main geht nach Staging (deploy-staging.yml), nicht hierher.
 #   Manuell (Run workflow, Branch main) deployt main ohne Gate: die Freigabe für Shopware-Updates
 #   und für alles, was Entwickler gemergt haben.
-#   Automatisch prüft das Gate stündlich, ob zwischen Produktion und main nur Sicherheitsupdates
+#   Automatisch prüft das Gate zweimal täglich, ob zwischen Produktion und main nur Sicherheitsupdates
 #   liegen und Staging dafür grün ist, und deployt dann im Zeitfenster. Nur mit SECURITY_AUTODEPLOY=true.
+#   Bis dahin sind die geplanten Läufe "skipped" und kosten nur ein paar Sekunden.
 #
 # Ohne Staging (STAGING_URL leer):
 #   Jeder Push auf main deployt direkt nach Produktion. Das Zeitfenster für Sicherheitsupdates
@@ -19,7 +20,10 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: '7 5-14 * * 1-5'   # stündlich in UTC; nur mit Staging, Wochentage und Uhrzeit prüft das Gate
+    # 09:07 und 12:07 UTC = 10:07/13:07 (Winter) bzw. 11:07/14:07 (Sommer) Berlin, Mo–Do: beide Termine
+    # im Standardfenster AUTODEPLOY_DAYS=1-4/AUTODEPLOY_HOURS=8-14 und nach dem Sicherheitslauf um 07:17 UTC.
+    # Bei eigenem Zeitfenster die Termine mitziehen, sonst trifft kein Lauf das Fenster.
+    - cron: '7 9,12 * * 1-4'
 
 # Eigene Gruppe pro Umgebung; laufende Deploys nicht abbrechen (sonst bleibt der Deployer-Lock stehen)
 concurrency:

@@ -52,7 +52,8 @@ Lies nie `auth.json` oder `.env*`. Für Composer-Befehle ohne Zugangsdaten setzt
 | `uses: …@main` oder `@<branch>` | Ungetestete Template-Änderungen landen sofort im Shop. Wird der Branch gelöscht, bricht der Workflow |
 | `cancel-in-progress: true` bei Deploys | Ein abgebrochener Deployer-Lauf hinterlässt einen Lock |
 | Ohne Staging `SECURITY_AUTODEPLOY`/`SHOPWARE_AUTOMERGE` setzen | Wirkungslos, das Zeitfenster gilt beim Merge |
-| Eigene `AUTODEPLOY_HOURS`, aber Cron unverändert | Der Lauf liegt außerhalb des Fensters, und ohne Staging wird nie gemergt |
+| Eigene `AUTODEPLOY_DAYS`/`AUTODEPLOY_HOURS`, aber Cron unverändert | Der Lauf liegt außerhalb des Fensters: ohne Staging wird nie gemergt, mit Staging nie automatisch deployt (Gate-Termine in `deploy-production.yml`) |
+| Gate wieder stündlich planen | Rund 50 übersprungene Läufe pro Woche in Actions; zwei Termine im Fenster reichen, weil der Sicherheitslauf einmal täglich kommt |
 | `PRODUCTION_URL` fehlt | Kein Smoke-Test und kein Rollback |
 | Alter Aufrufer mit eigenen `smoke`/`rollback`-Jobs und zusätzlich `smoke_url`/`rollback` | Smoke-Test doppelt, im Fehlerfall zwei Rollbacks, also zwei Releases zurück |
 | Bot-App mit Bypass, damit „es durchgeht“ | Build-Check und Required Checks wirken nicht mehr |
