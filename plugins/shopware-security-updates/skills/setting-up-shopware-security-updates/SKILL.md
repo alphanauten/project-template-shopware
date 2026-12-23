@@ -15,7 +15,7 @@ Die Logik liegt in `alphanauten/project-template-shopware` als Reusable Workflow
 2. **Projekt prüfen** (Tabelle unten), bevor du Dateien schreibst.
 3. **Aufrufer schreiben.** Kopiere `security-update.yml` und `deploy-production.yml`, mit Staging auch `deploy-staging.yml`, aus dem Template. Alte Workflows gleichen Namens ersetzt du vollständig:
    - Alle `uses:` bleiben auf `@v1`, nie `@main` oder ein Branch.
-   - Setze `php_version` überall auf dieselbe Server-Minor (Security-Update, Build, Rollback, Staging).
+   - Setze `php_version` überall auf dieselbe Server-Minor (Security-Update, Build, Staging). Smoke-Test und Rollback stecken in `reusable-deploy.yml` (`smoke_url`, `rollback`), keine eigenen Jobs dafür im Aufrufer.
    - Projektspezifische Eingaben aus dem alten Workflow übernehmen, z. B. `node_version`. Was der alte Workflow nicht setzt, bleibt beim Standard.
    - Weitere Dateien (AGENTS.md, README, …) nur auf Nachfrage ändern.
 4. **actionlint** ausführen, z. B. `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest`. SC2016 zu PHP in einfachen Anführungszeichen ist erwartet. actionlint prüft keine Eingaben entfernter Workflows: Gleiche jedes `with:` von Hand mit `on.workflow_call.inputs` der Reusables in `@v1` ab.
@@ -54,4 +54,5 @@ Lies nie `auth.json` oder `.env*`. Für Composer-Befehle ohne Zugangsdaten setzt
 | Ohne Staging `SECURITY_AUTODEPLOY`/`SHOPWARE_AUTOMERGE` setzen | Wirkungslos, das Zeitfenster gilt beim Merge |
 | Eigene `AUTODEPLOY_HOURS`, aber Cron unverändert | Der Lauf liegt außerhalb des Fensters, und ohne Staging wird nie gemergt |
 | `PRODUCTION_URL` fehlt | Kein Smoke-Test und kein Rollback |
+| Alter Aufrufer mit eigenen `smoke`/`rollback`-Jobs und zusätzlich `smoke_url`/`rollback` | Smoke-Test doppelt, im Fehlerfall zwei Rollbacks, also zwei Releases zurück |
 | Bot-App mit Bypass, damit „es durchgeht“ | Build-Check und Required Checks wirken nicht mehr |

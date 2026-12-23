@@ -13,7 +13,7 @@ name: Deployment to Production
 #   gilt dann beim automatischen Merge (security-update.yml).
 #
 # In beiden Fällen folgt ein Smoke-Test gegen PRODUCTION_URL. Scheitert er, wird automatisch
-# auf das vorige Release zurückgesetzt (reusable-rollback.yml).
+# auf das vorige Release zurückgesetzt (reusable-rollback.yml). Beides steckt in reusable-deploy.yml.
 on:
   push:
     branches: [main]
@@ -51,25 +51,7 @@ jobs:
     uses: alphanauten/project-template-shopware/.github/workflows/reusable-deploy.yml@v1
     with:
       environment: "production"
-      php_version: '8.3'   # PHP-Version des Servers (Minor)
-    secrets: inherit
-
-  smoke:
-    needs: build
-    # Ohne eigene Bedingung übersprungen, sobald das Gate übersprungen wird (manueller Start, Push)
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    uses: alphanauten/project-template-shopware/.github/workflows/reusable-smoke-test.yml@v1
-    with:
-      url: ${{ vars.PRODUCTION_URL }}
-    secrets:
-      BASIC_AUTH: ${{ secrets.PRODUCTION_BASIC_AUTH }}
-
-  # Nur wenn der Deploy durchlief und erst der Smoke-Test scheiterte (nicht bei fehlender PRODUCTION_URL)
-  rollback:
-    needs: [build, smoke]
-    if: ${{ failure() && needs.build.result == 'success' && needs.smoke.result == 'failure' && vars.PRODUCTION_URL != '' }}
-    uses: alphanauten/project-template-shopware/.github/workflows/reusable-rollback.yml@v1
-    with:
-      environment: "production"
-      php_version: '8.3'   # wie beim Build
-    secrets: inherit
+      php_version: '8.3'   # PHP-Version des Servers (Minor), gilt auch für den Rollback
+      smoke_url: ${{ vars.PRODUCTION_URL }}   # leer = kein Smoke-Test und kein Rollback
+      rollback: true
+    secrets: inherit   # inkl. PRODUCTION_BASIC_AUTH, falls gesetzt
