@@ -26,11 +26,29 @@ on:
         default: '--openssl-legacy-provider'
         description: Optional Node options for the build
 
+      # Smoke-Test und Rollback hängen hier und nicht im Aufrufer, damit Korrekturen mit dem Tag
+      # ankommen. Beides ist opt-in: Aufrufer ohne diese Eingaben verhalten sich wie bisher.
+      smoke_url:
+        required: false
+        type: string
+        default: ''
+        description: 'Nach dem Deploy Smoke-Test gegen diese URL (reusable-smoke-test.yml); leer = keiner'
+
+      rollback:
+        required: false
+        type: boolean
+        default: false
+        description: 'Scheitert der Smoke-Test, auf das vorige Release zurücksetzen. Nur wo Deployer mehr als ein Release hält (keep_releases)'
+
     secrets:
       SHOPWARE_PACKAGES_TOKEN:
         required: true
       DEPLOYMENT_SSH_KEY:
         required: true
+      PRODUCTION_BASIC_AUTH:
+        required: false
+      STAGING_BASIC_AUTH:
+        required: false
 
 jobs:
   build:
@@ -88,3 +106,26 @@ jobs:
         with:
           dep: deploy ${{ inputs.environment }}
           private-key: ${{ secrets.DEPLOYMENT_SSH_KEY }}
+
+  smoke:
+    needs: build
+    if: ${{ inputs.smoke_url != '' }}
+    uses: alphanauten/project-template-shopware/.github/workflows/reusable-smoke-test.yml@v1
+    with:
+      url: ${{ inputs.smoke_url }}
+    secrets:
+      # Basic Auth je Umgebung: PRODUCTION_BASIC_AUTH bzw. STAGING_BASIC_AUTH ("user:passwort")
+      BASIC_AUTH: >-
+        ${{ (inputs.environment == 'production' && secrets.PRODUCTION_BASIC_AUTH) ||
+            (inputs.environment == 'staging' && secrets.STAGING_BASIC_AUTH) || '' }}
+
+  # Nur wenn der Deploy durchlief und erst der Smoke-Test scheiterte
+  rollback:
+    needs: [build, smoke]
+    if: ${{ failure() && inputs.rollback && needs.build.result == 'success' && needs.smoke.result == 'failure' }}
+    uses: alphanauten/project-template-shopware/.github/workflows/reusable-rollback.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      php_version: ${{ inputs.php_version }}
+    secrets:
+      DEPLOYMENT_SSH_KEY: ${{ secrets.DEPLOYMENT_SSH_KEY }}

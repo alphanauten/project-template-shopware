@@ -12,6 +12,8 @@ concurrency:
   group: deployment-staging
 
 jobs:
+  # Ein grüner Lauf dieses Workflows (Deploy + Smoke-Test) ist die Voraussetzung für den
+  # automatischen Produktions-Deploy. Kein Rollback: Staging hält meist nur ein Release.
   build:
     if: ${{ vars.STAGING_URL != '' }}
     name: Build & Deploy
@@ -19,13 +21,5 @@ jobs:
     with:
       environment: "staging"
       php_version: '8.3'   # PHP-Version des Servers (Minor), wie in deploy-production.yml
-    secrets: inherit
-
-  # Ein grüner Lauf dieses Workflows ist die Voraussetzung für den automatischen Produktions-Deploy
-  smoke:
-    needs: build
-    uses: alphanauten/project-template-shopware/.github/workflows/reusable-smoke-test.yml@v1
-    with:
-      url: ${{ vars.STAGING_URL }}
-    secrets:
-      BASIC_AUTH: ${{ secrets.STAGING_BASIC_AUTH }}
+      smoke_url: ${{ vars.STAGING_URL }}
+    secrets: inherit   # inkl. STAGING_BASIC_AUTH, falls gesetzt
