@@ -1,0 +1,6 @@
+{
+  "name": "shop-monitoring",
+  "description": "Liest im Projekt-Repo die Fehler aus dem Alphanauten-Monitoring (GlitchTip, Erreichbarkeit, Bestellprüfung) über das Dashboard-MCP und verfolgt sie bis zur Codezeile.",
+  "version": "1.0.0",
+  "author": { "name": "Alphanauten" }
+}
