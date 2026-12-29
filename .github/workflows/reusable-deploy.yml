@@ -99,8 +99,8 @@ jobs:
           path: ${{ steps.composer.outputs.dir }}
           key: composer-${{ hashFiles('./composer.lock') }}
 
-      # Commit für GlitchTip/Sentry (Ereignisse tragen release = Commit). Nur die Kopie im Runner; .env.local auf dem
-      # Server setzt SENTRY_RELEASE nicht, also gilt dieser Wert. Shops ohne Sentry-Bundle ignorieren ihn.
+      # Commit für GlitchTip/Sentry (Ereignisse tragen release = Commit). Nur die Kopie im Runner. Setzt .env.local auf dem
+      # Server SENTRY_RELEASE nicht (Standard), gilt dieser Wert. Shops ohne Sentry-Bundle ignorieren ihn.
       - name: Set SENTRY_RELEASE
         run: printf '\nSENTRY_RELEASE=%s\n' "$GITHUB_SHA" >> .env
 
