@@ -7,6 +7,11 @@
       "name": "shopware-security-updates",
       "source": "./plugins/shopware-security-updates",
       "description": "Richtet die automatischen Sicherheitsupdates aus project-template-shopware in Shopware-6-Projekten ein (mit und ohne Staging)."
+    },
+    {
+      "name": "shop-monitoring",
+      "source": "./plugins/shop-monitoring",
+      "description": "Liest im Projekt-Repo die Fehler aus dem Alphanauten-Monitoring (GlitchTip, Erreichbarkeit, Bestellprüfung) über das Dashboard-MCP und verfolgt sie bis zur Codezeile."
     }
   ]
 }
